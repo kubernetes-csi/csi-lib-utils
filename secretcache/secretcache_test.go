@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 )
@@ -536,246 +536,238 @@ func TestNoSecondReadAfterConcurrentRead(t *testing.T) {
 	assert.EqualValues(t, 1, client.calls.Load())
 }
 
-// versionedClient returns, as data, how many times that Secret has been read.
-// Each of the first blocked reads of the Secret "a" signals started and waits for its release.
+// versionedClient is a client whose Secrets are bumped by rotate. The first reads of "a" can be
+// held back after they have looked at the Secret: started is closed when such a read has looked
+// at it, and its release function lets it return.
 type versionedClient struct {
 	*fakeClient
-	started []chan struct{}
-	release []func()
+	versions sync.Map // name -> *atomic.Int64
+	started  []chan struct{}
+	release  []func()
 }
 
-func newVersionedClient(t *testing.T, blocked int) *versionedClient {
+func (v *versionedClient) version(name string) *atomic.Int64 {
+	n, _ := v.versions.LoadOrStore(name, new(atomic.Int64))
+	return n.(*atomic.Int64)
+}
+
+// rotate changes the Secret and returns its new version.
+func (v *versionedClient) rotate(name string) int64 { return v.version(name).Add(1) }
+
+func data(version int64) map[string]string {
+	return map[string]string{"version": strconv.FormatInt(version, 10)}
+}
+
+func newVersionedClient(t *testing.T, held int, delay time.Duration) *versionedClient {
 	v := &versionedClient{}
-	var released []chan struct{}
-	for i := 0; i < blocked; i++ {
-		ch := make(chan struct{})
-		release := sync.OnceFunc(func() { close(ch) })
-		// A failing test must not leave reads blocked.
-		t.Cleanup(release)
+	var gates []chan struct{}
+	var reads atomic.Int32
+	for i := 0; i < held; i++ {
+		gate := make(chan struct{})
+		release := sync.OnceFunc(func() { close(gate) })
+		t.Cleanup(release) // a failing test must not leave reads blocked
 		v.started = append(v.started, make(chan struct{}))
 		v.release = append(v.release, release)
-		released = append(released, ch)
+		gates = append(gates, gate)
 	}
-	var mu sync.Mutex
-	reads := map[string]int{}
 	v.fakeClient = &fakeClient{get: func(_ context.Context, _, name string) (*v1.Secret, error) {
-		mu.Lock()
-		reads[name]++
-		n := reads[name]
-		mu.Unlock()
-		if name == "a" && n <= blocked {
-			close(v.started[n-1])
-			<-released[n-1]
+		seen := v.version(name).Load()
+		if name == "a" {
+			if n := int(reads.Add(1)); n <= held {
+				close(v.started[n-1])
+				<-gates[n-1]
+			}
 		}
-		return secret(map[string]string{"version": strconv.Itoa(n)}), nil
+		time.Sleep(delay) // the answer is on its way while Secrets rotate
+		return secret(data(seen)), nil
 	}}
 	return v
 }
 
-type result struct {
-	version string
-	err     error
-}
-
-// getAsync reports to a channel because only the test goroutine may fail the test.
-func getAsync(c *Cache, name string) <-chan result {
-	ch := make(chan result, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		got, err := c.Get(ctx, ref(name))
-		ch <- result{got["version"], err}
-	}()
-	return ch
-}
-
-func receive[T any](t *testing.T, ch <-chan T) T {
+func get(t *testing.T, c *Cache, name string) map[string]string {
 	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(15 * time.Second):
-		t.Fatal("timed out")
-		panic("unreachable")
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	got, err := c.Get(ctx, ref(name))
+	require.NoError(t, err)
+	return got
 }
 
-func awaitVersion(t *testing.T, ch <-chan result) string {
-	t.Helper()
-	r := receive(t, ch)
-	require.NoError(t, r.err)
-	return r.version
-}
-
-func version(t *testing.T, c *Cache, name string) string {
-	t.Helper()
-	return awaitVersion(t, getAsync(c, name))
-}
-
-func TestInvalidateDropsOnlyThatSecret(t *testing.T) {
-	client := newVersionedClient(t, 0)
+func TestInvalidateDropsMatchingData(t *testing.T) {
+	client := newVersionedClient(t, 0, 0)
 	c, _ := newTestCache(t, client.fakeClient, time.Minute, 10)
-	assert.Equal(t, "1", version(t, c, "a"))
-	assert.Equal(t, "1", version(t, c, "b"))
+	old := get(t, c, "a")
+	client.rotate("a")
+	assert.Equal(t, data(0), get(t, c, "a"), "the cache does not know about the change")
 
-	c.Invalidate(ref("a"))
-	assert.Equal(t, "2", version(t, c, "a"))
-	assert.Equal(t, "2", version(t, c, "a"), "the new data must be cached")
-	assert.Equal(t, "1", version(t, c, "b"))
+	c.Invalidate(ref("a"), old)
+	assert.Equal(t, data(1), get(t, c, "a"))
+	assert.EqualValues(t, 2, client.calls.Load())
+	assert.Equal(t, data(1), get(t, c, "a"), "the new data must be cached")
+	assert.EqualValues(t, 2, client.calls.Load())
 }
 
-func TestInvalidateDuringRead(t *testing.T) {
-	client := newVersionedClient(t, 1)
+func TestInvalidateKeepsDifferentData(t *testing.T) {
+	client := newVersionedClient(t, 0, 0)
 	c, _ := newTestCache(t, client.fakeClient, time.Minute, 10)
+	old := get(t, c, "a")
+	client.rotate("a")
+	c.Invalidate(ref("a"), old)
+	assert.Equal(t, data(1), get(t, c, "a"))
 
-	old := getAsync(c, "a")
-	receive(t, client.started[0])
-	c.Invalidate(ref("a"))
-
-	assert.Equal(t, "2", version(t, c, "a"), "must not join the read started before Invalidate")
-	client.release[0]()
-	assert.Equal(t, "1", awaitVersion(t, old), "a caller already waiting keeps its result")
-	assert.Equal(t, "2", version(t, c, "a"), "the old read must not replace the newer data")
+	// A late failure that used the old data must not drop the data read since.
+	c.Invalidate(ref("a"), old)
+	assert.Equal(t, data(1), get(t, c, "a"))
+	assert.EqualValues(t, 2, client.calls.Load())
 }
 
-func TestInvalidatedReadIsNotCached(t *testing.T) {
-	client := newVersionedClient(t, 1)
+func TestInvalidateOnlyDropsThatSecret(t *testing.T) {
+	client := newVersionedClient(t, 0, 0)
 	c, _ := newTestCache(t, client.fakeClient, time.Minute, 10)
-
-	old := getAsync(c, "a")
-	receive(t, client.started[0])
-	c.Invalidate(ref("a"))
-	client.release[0]()
-	awaitVersion(t, old)
-
-	assert.Equal(t, "2", version(t, c, "a"))
+	client.rotate("b") // so that the two Secrets have different data
+	a, b := get(t, c, "a"), get(t, c, "b")
+	c.Invalidate(ref("a"), a)
+	get(t, c, "a")
+	get(t, c, "b")
+	assert.EqualValues(t, 3, client.calls.Load())
+	c.Invalidate(ref("a"), b) // the data of another Secret is not a match
+	get(t, c, "a")
+	assert.EqualValues(t, 3, client.calls.Load())
 }
 
-func TestOldReadFinishesWhileNewerIsInFlight(t *testing.T) {
-	client := newVersionedClient(t, 2)
+func TestInvalidateOnlyDropsThatNamespace(t *testing.T) {
+	client := newVersionedClient(t, 0, 0)
 	c, _ := newTestCache(t, client.fakeClient, time.Minute, 10)
+	other := &v1.SecretReference{Namespace: "other", Name: "a"}
+	used := get(t, c, "a")
+	_, err := c.Get(context.Background(), other)
+	require.NoError(t, err)
 
-	old := getAsync(c, "a")
-	receive(t, client.started[0])
-	c.Invalidate(ref("a"))
-	newer := getAsync(c, "a")
-	receive(t, client.started[1])
-
-	client.release[0]()
-	awaitVersion(t, old)
-	_, cached := c.lru.Get(types.NamespacedName{Namespace: "ns", Name: "a"})
-	assert.False(t, cached, "the old read must not be stored")
-
-	client.release[1]()
-	awaitVersion(t, newer)
-	assert.Equal(t, "2", version(t, c, "a"), "the newer read must be cached")
+	c.Invalidate(other, used)
+	_, err = c.Get(context.Background(), other)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, client.calls.Load(), "only the Secret in that namespace is dropped")
+	get(t, c, "a")
+	assert.EqualValues(t, 3, client.calls.Load())
 }
 
-// A read that was requested before Invalidate but has not reached the API server yet
-// must not take over from the read that replaced it.
-func TestInvalidateBeforeReadStarts(t *testing.T) {
-	client := newVersionedClient(t, 0)
+func TestInvalidateNeedsExactData(t *testing.T) {
+	client := newVersionedClient(t, 0, 0)
 	c, _ := newTestCache(t, client.fakeClient, time.Minute, 10)
-	paused := make(chan struct{})
-	resume := make(chan struct{})
-	release := sync.OnceFunc(func() { close(resume) })
-	t.Cleanup(release)
-	var once sync.Once
-	c.beforeRead = func() {
-		first := false
-		once.Do(func() { first = true })
-		if first {
-			close(paused)
-			<-resume
-		}
-	}
-
-	old := getAsync(c, "a")
-	receive(t, paused)
-	c.Invalidate(ref("a"))
-	release()
-	assert.Equal(t, "1", awaitVersion(t, old))
-
-	assert.Equal(t, "2", version(t, c, "a"), "the invalidated read must not be cached")
+	get(t, c, "a")
+	c.Invalidate(ref("a"), nil)
+	c.Invalidate(ref("a"), map[string]string{})
+	c.Invalidate(ref("a"), map[string]string{"version": "0", "extra": "x"})
+	get(t, c, "a")
+	assert.EqualValues(t, 1, client.calls.Load(), "only an exact match drops the data")
 }
 
-func TestInvalidateDoesNotAffectOtherReads(t *testing.T) {
-	client := newVersionedClient(t, 1)
-	c, _ := newTestCache(t, client.fakeClient, time.Minute, 10)
-
-	pending := getAsync(c, "a")
-	receive(t, client.started[0])
-	c.Invalidate(ref("b"))
-	client.release[0]()
-	awaitVersion(t, pending)
-
-	assert.Equal(t, "1", version(t, c, "a"), "must still be cached")
-	assert.Eventually(t, func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return len(c.pending) == 0
-	}, 10*time.Second, time.Millisecond, "finished reads must not be tracked")
+func TestInvalidateEmptySecret(t *testing.T) {
+	client := &fakeClient{get: func(context.Context, string, string) (*v1.Secret, error) { return &v1.Secret{}, nil }}
+	c, _ := newTestCache(t, client, time.Minute, 10)
+	_, err := c.Get(context.Background(), ref("a"))
+	require.NoError(t, err)
+	c.Invalidate(ref("a"), nil)
+	_, err = c.Get(context.Background(), ref("a"))
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, client.calls.Load(), "nil equals an empty Secret")
 }
 
 func TestInvalidateWithNothingToDrop(t *testing.T) {
 	for _, ttl := range []time.Duration{0, time.Minute} {
 		client := staticClient(nil)
 		c, _ := newTestCache(t, client, ttl, 1)
-		c.Invalidate(nil)
-		c.Invalidate(ref("never-read"))
-		c.Invalidate(&v1.SecretReference{})
+		c.Invalidate(nil, nil)
+		c.Invalidate(ref("never-read"), map[string]string{"k": "v"})
+		c.Invalidate(&v1.SecretReference{}, nil)
 		assert.EqualValues(t, 0, client.calls.Load())
 	}
 }
 
-// Under load, with Secrets rotated and invalidated mid-run, no Get may return data older than the
-// last Invalidate that returned before it, and each Invalidate may cost at most one extra read.
-func TestLoadWithInvalidation(t *testing.T) {
+func TestInvalidateIgnoresExpiredData(t *testing.T) {
+	client := newVersionedClient(t, 0, 0)
+	c, clock := newTestCache(t, client.fakeClient, time.Minute, 10)
+	old := get(t, c, "a")
+	clock.Add(2 * time.Minute)
+	c.Invalidate(ref("a"), old)
+	get(t, c, "a")
+	assert.EqualValues(t, 2, client.calls.Load())
+}
+
+// A read in progress is left alone. If it saves data from before the change,
+// the next rejected call drops that data too.
+func TestInvalidateLeavesReadsInProgressAlone(t *testing.T) {
+	client := newVersionedClient(t, 1, 0)
+	c, _ := newTestCache(t, client.fakeClient, time.Minute, 10)
+
+	waiter := make(chan map[string]string, 1)
+	go func() {
+		got, err := c.Get(context.Background(), ref("a"))
+		assert.NoError(t, err)
+		waiter <- got
+	}()
+	select {
+	case <-client.started[0]:
+	case <-time.After(10 * time.Second):
+		t.Fatal("read did not start")
+	}
+	client.rotate("a") // the read has already looked at version 0
+	c.Invalidate(ref("a"), data(0))
+	joined := make(chan map[string]string, 1)
+	go func() {
+		got, err := c.Get(context.Background(), ref("a"))
+		assert.NoError(t, err)
+		joined <- got
+	}()
+	time.Sleep(50 * time.Millisecond) // let the second caller reach the read in progress
+	client.release[0]()
+	for _, ch := range []chan map[string]string{waiter, joined} {
+		select {
+		case got := <-ch:
+			assert.Equal(t, data(0), got, "callers keep the result of the read in progress")
+		case <-time.After(10 * time.Second):
+			t.Fatal("caller did not return")
+		}
+	}
+	assert.EqualValues(t, 1, client.calls.Load(), "a caller after Invalidate joins the read in progress")
+
+	assert.Equal(t, data(0), get(t, c, "a"), "the old data was cached")
+	c.Invalidate(ref("a"), data(0))
+	assert.Equal(t, data(1), get(t, c, "a"), "and the next rejection drops it")
+}
+
+// Workers whose credentials are rejected invalidate them and retry while Secrets are rotated.
+// The workers retry at once, which is the worst case; sidecars should back off. The ttl and size
+// are chosen so that nothing expires or is evicted. Old data can be left behind, so what must hold
+// is that the cache converges and that reads follow the rotations and not the many rejections.
+func TestLoadWithRotation(t *testing.T) {
 	const requests, workers = 1500, 100
 	for _, secrets := range []int{1, 10, 20, 50} {
 		for _, rotateEvery := range []int{0, 25} {
 			t.Run(fmt.Sprintf("secrets=%d/rotateEvery=%d", secrets, rotateEvery), func(t *testing.T) {
-				current := make([]atomic.Int64, secrets) // version in the API server
-				floor := make([]atomic.Int64, secrets)   // oldest version a new Get may return
-				client := &fakeClient{get: func(_ context.Context, _, name string) (*v1.Secret, error) {
-					i, err := strconv.Atoi(name)
-					if err != nil {
-						return nil, err
-					}
-					v := current[i].Load()
-					// The answer is on its way while rotations happen.
-					time.Sleep(2 * time.Millisecond)
-					return secret(map[string]string{"version": strconv.FormatInt(v, 10)}), nil
-				}}
-				c, _ := newTestCache(t, client, time.Hour, 128)
-				get := func(i int) int64 {
-					got, err := c.Get(context.Background(), ref(strconv.Itoa(i)))
-					if !assert.NoError(t, err) {
-						return -1
-					}
-					v, err := strconv.ParseInt(got["version"], 10, 64)
-					assert.NoError(t, err)
-					return v
-				}
+				client := newVersionedClient(t, 0, 2*time.Millisecond)
+				c, _ := newTestCache(t, client.fakeClient, time.Hour, 128)
+				current := func(name string) map[string]string { return data(client.version(name).Load()) }
 
-				var next, rotations, stale atomic.Int64
+				var next, rotations, rejections atomic.Int64
 				var wg sync.WaitGroup
 				for w := 0; w < workers; w++ {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
 						for n := int(next.Add(1)); n <= requests; n = int(next.Add(1)) {
-							i := n % secrets
+							name := strconv.Itoa(n % secrets)
 							if rotateEvery > 0 && n%rotateEvery == 0 {
-								v := current[i].Add(1)
-								c.Invalidate(ref(strconv.Itoa(i)))
-								for old := floor[i].Load(); old < v && !floor[i].CompareAndSwap(old, v); old = floor[i].Load() {
-								}
+								client.rotate(name)
 								rotations.Add(1)
 							}
-							oldest := floor[i].Load()
-							if get(i) < oldest {
-								stale.Add(1)
+							for attempt := 0; attempt < 5; attempt++ {
+								used, err := c.Get(context.Background(), ref(name))
+								if !assert.NoError(t, err) || maps.Equal(used, current(name)) {
+									break
+								}
+								rejections.Add(1) // the driver would reject these credentials
+								c.Invalidate(ref(name), used)
 							}
 						}
 					}()
@@ -783,16 +775,23 @@ func TestLoadWithInvalidation(t *testing.T) {
 				wg.Wait()
 
 				reads := int64(client.calls.Load())
-				assert.Zero(t, stale.Load(), "stale results")
-				assert.LessOrEqual(t, reads, int64(secrets)+rotations.Load(), "API reads")
+				assert.LessOrEqual(t, reads, 2*(int64(secrets)+rotations.Load()), "API reads")
 				if rotateEvery == 0 {
 					assert.EqualValues(t, secrets, reads, "API reads")
+					assert.Zero(t, rejections.Load())
 				}
-				for i := range current {
-					assert.Equal(t, current[i].Load(), get(i), "old data left in the cache for Secret %d", i)
+				for i := 0; i < secrets; i++ {
+					name := strconv.Itoa(i)
+					for attempt := 0; ; attempt++ {
+						used := get(t, c, name)
+						if maps.Equal(used, current(name)) {
+							break
+						}
+						require.Less(t, attempt, 3, "Secret %s did not converge", name)
+						c.Invalidate(ref(name), used)
+					}
 				}
-				assert.Empty(t, c.pending)
-				t.Logf("requests=%d invalidations=%d apiReads=%d stale=%d", requests, rotations.Load(), reads, stale.Load())
+				t.Logf("requests=%d rotations=%d rejections=%d apiReads=%d", requests, rotations.Load(), rejections.Load(), reads)
 			})
 		}
 	}
@@ -813,10 +812,10 @@ func TestRace(t *testing.T) {
 					return
 				}
 				assert.Equal(t, "v", got["k"])
-				got["x"] = "y"
 				if j%7 == 0 {
-					c.Invalidate(ref(name))
+					c.Invalidate(ref(name), got)
 				}
+				got["x"] = "y"
 				if j%50 == 0 {
 					clock.Add(time.Second)
 				}
