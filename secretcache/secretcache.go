@@ -81,8 +81,9 @@ func newCache(lifetime context.Context, client kubernetes.Interface, ttl time.Du
 }
 
 // Get returns a copy of the data of the Secret ref points to, or nil if ref is nil.
-// ctx only bounds how long this caller waits; the read itself runs on the lifetime context
-// and its result is cached even if every caller gave up.
+// With caching enabled, ctx only bounds how long this caller waits; the read itself runs on the
+// lifetime context and its result is cached even if every caller gave up.
+// With caching disabled, the read uses ctx.
 func (c *Cache) Get(ctx context.Context, ref *v1.SecretReference) (map[string]string, error) {
 	if ref == nil {
 		return nil, nil
@@ -121,6 +122,32 @@ func (c *Cache) Get(ctx context.Context, ref *v1.SecretReference) (map[string]st
 			return nil, res.Err
 		}
 		return maps.Clone(res.Val.(map[string]string)), nil
+	}
+}
+
+// Invalidate drops the cached data of the Secret ref points to, but only if it is equal to used,
+// the data of the request a CSI driver rejected. Different cached data is probably newer and stays.
+//
+// Call it only for failures that show the credentials were refused, not for every error:
+// each call that matches costs one API read on the next Get, and many calls for one Secret
+// can each cost one. Wait between retries, because a Secret that has not changed yet is read
+// and cached again for the ttl.
+//
+// used must be the data that Get returned and the caller sent unmodified, and the caller must not
+// change it during the call. If it differs in any key or value, nothing is dropped and nothing
+// tells the caller. A nil map equals an empty one.
+//
+// Reads in progress are not affected. The next Get may return data from before the change, or from
+// a Secret that has not changed yet, so only repeated rejections converge on the current data.
+// A compare and a concurrent store are not atomic: a newer entry stored in between may be dropped
+// and is then read once more. It does nothing if ref is nil or the cache is disabled.
+func (c *Cache) Invalidate(ref *v1.SecretReference, used map[string]string) {
+	if ref == nil || c.lru == nil {
+		return
+	}
+	key := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
+	if data, ok := c.lookup(key); ok && maps.Equal(data, used) {
+		c.lru.Remove(key)
 	}
 }
 
