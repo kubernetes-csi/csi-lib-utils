@@ -3,7 +3,7 @@ module github.com/kubernetes-csi/csi-lib-utils
 go 1.26.0
 
 require (
-	github.com/container-storage-interface/spec v1.14.0
+	github.com/container-storage-interface/spec v1.13.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.72.0
